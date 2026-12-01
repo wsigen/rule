@@ -1,0 +1,412 @@
+/**
+ * Sub-Store 文件 → Mihomo 配置「脚本操作」复写脚本
+ * 功能：
+ *   1. 防 DNS 泄漏（fake-ip + respect-rules + nameserver-policy 分流 + 代理服务器域名单独解析）
+ *   2. 去广告（category-ads-all 规则集 REJECT）
+ *   3. AI 分流（OpenAI / Claude / Gemini / Perplexity / Copilot）
+ *   4. 视频分流（YouTube / Netflix / Disney+ / TikTok / HBO / 国内爱优腾B站）
+ *   5. 按节点名称自动识别国家/地区并动态生成分组（订阅变动时自动增删）
+ *   6. Telegram 专属分组（域名 + IP 段）
+ *   7. 低倍率节点优选（自动识别 0.x 倍/低倍率节点，看大流量视频省流量）
+ *   8. 链式代理（dialer-proxy：入口节点 → 落地节点 串联，提升隐匿性/解锁）
+ *      注：relay 组已被新版内核移除，本脚本采用 dialer-proxy 克隆节点方式实现
+ *
+ * 使用方法：Sub-Store 前端 → 「文件」→ 新建 Mihomo 配置 → 绑定订阅 →
+ *           添加「脚本操作」→ 粘贴本文件全部内容 → 保存生成订阅链接。
+ */
+
+// ====================== 可自定义区 ======================
+
+// 国内 DNS（加密，用于国内域名 & 解析节点域名）
+const DNS_CN = [
+  "https://223.5.5.5/dns-query",
+  "https://223.6.6.6/dns-query",
+];
+
+// 国外 DNS（加密，通过代理出口查询，防泄漏）
+const DNS_GLOBAL = [
+  "https://dns.cloudflare.com/dns-query",
+  "https://dns.google/dns-query",
+];
+
+// 是否启用 IPv6（网络不支持 IPv6 时保持 false）
+const IPV6 = false;
+
+// 机场信息节点过滤正则（流量/到期/官网等提示节点不进分组）
+const INFO_NODE_REGEX =
+  /流量|到期|过期|剩余|官网|官方|客服|重置|网址|订阅|电报|群|TG|QQ|使用说明|套餐/i;
+
+// 低倍率节点识别正则（0.1x / 0.5倍 / 低倍率 等命名，用于省流量看大流量内容）
+const LOW_RATE_REGEX = /0\.[0-9]+\s*[xX倍]|低倍率|低倍|省流/;
+
+// 链式代理开关：置 true 生成「入口 → 落地」链式代理组（dialer-proxy 方式，兼容新版内核）
+const ENABLE_RELAY = true;
+
+// 控制面板：局域网访问填 0.0.0.0:9090，仅本机填 127.0.0.1:9090
+const EXTERNAL_CONTROLLER = "0.0.0.0:9090";
+// 面板访问密钥（建议修改为自己的随机字符串）
+const UI_SECRET = "sub-store-mihomo";
+// 入站：TUN 透明代理开关（服务器做本机/网关代理时保持 true）
+const ENABLE_TUN = true;
+// HTTP+SOCKS 混合代理端口（显式代理用）
+const MIXED_PORT = 7890;
+// DNS 监听端口：网关模式下客户端 DNS 指向本机，需监听标准 53 端口
+// （若系统 53 被 systemd-resolved 等占用，改回 :1053）
+const DNS_LISTEN = ":53";
+
+// 面板前端（zashboard，内核启动时自动下载到 ./ui 目录，gh-proxy 镜像国内可达）
+const DASHBOARD_URL =
+  "https://gh-proxy.com/https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
+
+// 地区识别表：name 为分组名，regex 匹配节点名
+const REGIONS = [
+  { name: "🇭🇰 香港节点", regex: /港|HK|Hong.?Kong|🇭🇰/i },
+  { name: "🇹🇼 台湾节点", regex: /台|TW|Taiwan|🇹🇼/i },
+  { name: "🇯🇵 日本节点", regex: /日|JP|Japan|🇯🇵/i },
+  { name: "🇸🇬 狮城节点", regex: /新加坡|狮城|SG|Singapore|🇸🇬/i },
+  { name: "🇺🇸 美国节点", regex: /美|US|United.?States|America|🇺🇸/i },
+  { name: "🇰🇷 韩国节点", regex: /韩|KR|Korea|🇰🇷/i },
+];
+
+// MetaCubeX 规则集 CDN 基础地址（jsdelivr 镜像，国内服务器直连可达；海外可改回 https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo）
+const RULESET_BASE =
+  "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo";
+
+// ====================== 主函数 ======================
+
+function main(config) {
+  const allProxies = (config.proxies || []).map((p) => p.name);
+  // 真实可用节点 = 全部节点 - 信息提示节点
+  const validProxies = allProxies.filter((n) => !INFO_NODE_REGEX.test(n));
+
+  // ---------- 动态地区分组 ----------
+  const regionGroups = [];
+  const matched = new Set();
+  for (const region of REGIONS) {
+    const nodes = validProxies.filter((n) => region.regex.test(n));
+    if (nodes.length > 0) {
+      nodes.forEach((n) => matched.add(n));
+      regionGroups.push({
+        name: region.name,
+        type: "select",
+        proxies: nodes,
+      });
+    }
+  }
+  // 未被任何地区命中的节点
+  const otherNodes = validProxies.filter((n) => !matched.has(n));
+  if (otherNodes.length > 0) {
+    regionGroups.push({ name: "🌏 其他节点", type: "select", proxies: otherNodes });
+  }
+  const regionNames = regionGroups.map((g) => g.name);
+
+  // ---------- 低倍率节点分组（存在低倍率节点时才生成） ----------
+  const lowRateNodes = validProxies.filter((n) => LOW_RATE_REGEX.test(n));
+  const extraGroups = [];
+  const lowRateRef = [];
+  if (lowRateNodes.length > 0) {
+    extraGroups.push({
+      name: "💰 低倍率节点",
+      type: "select",
+      proxies: lowRateNodes,
+    });
+    lowRateRef.push("💰 低倍率节点");
+  }
+
+  // ---------- 链式代理（dialer-proxy：入口 → 落地 串联，新版内核已移除 relay 组） ----------
+  const relayRef = [];
+  if (ENABLE_RELAY && validProxies.length >= 2) {
+    // 为每个节点生成一个“落地克隆”，其 dialer-proxy 指向「🔰 链式入口」组，
+    // 流量路径：本机 → 链式入口当前选中节点 → 落地克隆节点 → 目标
+    const relayProxies = (config.proxies || [])
+      .filter((p) => !INFO_NODE_REGEX.test(p.name))
+      .map((p) => ({ ...p, name: `⛓️ ${p.name}`, "dialer-proxy": "🔰 链式入口" }));
+    config.proxies = (config.proxies || []).concat(relayProxies);
+    extraGroups.push(
+      {
+        name: "🔰 链式入口",
+        type: "select",
+        proxies: validProxies,
+      },
+      {
+        name: "⛓️ 链式代理",
+        type: "select",
+        proxies: relayProxies.map((p) => p.name),
+      }
+    );
+    relayRef.push("⛓️ 链式代理");
+  }
+
+  // ---------- 策略组 ----------
+  config["proxy-groups"] = [
+    {
+      name: "🚀 节点选择",
+      type: "select",
+      proxies: ["⚡ 自动选择", ...lowRateRef, ...regionNames, ...relayRef, "DIRECT"],
+    },
+    {
+      name: "⚡ 自动选择",
+      type: "url-test",
+      proxies: validProxies,
+      url: "http://www.gstatic.com/generate_204",
+      interval: 300,
+      tolerance: 50,
+      lazy: true,
+    },
+    {
+      name: "🤖 AI 服务",
+      type: "select",
+      proxies: ["🚀 节点选择", "⚡ 自动选择", ...regionNames, "DIRECT"],
+    },
+    {
+      name: "📺 国际媒体",
+      type: "select",
+      // 低倍率节点优先排前面，看大流量视频省套餐流量
+      proxies: ["🚀 节点选择", ...lowRateRef, "⚡ 自动选择", ...regionNames],
+    },
+    // ---------- 细分流媒体/服务组 ----------
+    {
+      name: "📹 YouTube",
+      type: "select",
+      proxies: ["🚀 节点选择", ...lowRateRef, "⚡ 自动选择", ...regionNames],
+    },
+    {
+      name: "🎞️ Netflix",
+      type: "select",
+      proxies: ["🚀 节点选择", ...lowRateRef, "⚡ 自动选择", ...regionNames],
+    },
+    {
+      name: "🎵 TikTok",
+      type: "select",
+      proxies: ["🚀 节点选择", "⚡ 自动选择", ...regionNames],
+    },
+    {
+      name: "🔍 Google",
+      type: "select",
+      proxies: ["🚀 节点选择", "⚡ 自动选择", ...regionNames],
+    },
+    {
+      name: "🐱 GitHub",
+      type: "select",
+      proxies: ["🚀 节点选择", "⚡ 自动选择", ...regionNames, "DIRECT"],
+    },
+    {
+      name: "🎮 游戏平台",
+      type: "select",
+      // Steam 下载直连快，社区/创意工坊被墙时可切代理
+      proxies: ["DIRECT", "🚀 节点选择", ...regionNames],
+    },
+    { name: "☁️ OneDrive", type: "select", proxies: ["DIRECT", "🚀 节点选择"] },
+    { name: "🪟 Microsoft", type: "select", proxies: ["DIRECT", "🚀 节点选择"] },
+    { name: "🍎 Apple", type: "select", proxies: ["DIRECT", "🚀 节点选择"] },
+    { name: "👛 Apple Wallet", type: "select", proxies: ["DIRECT", "🚀 节点选择"] },
+    {
+      name: "✈️ Telegram",
+      type: "select",
+      proxies: ["🚀 节点选择", "⚡ 自动选择", ...regionNames, ...relayRef],
+    },
+    { name: "🎬 国内媒体", type: "select", proxies: ["DIRECT", "🚀 节点选择"] },
+    { name: "🛑 广告拦截", type: "select", proxies: ["REJECT", "DIRECT"] },
+    {
+      name: "🐟 漏网之鱼",
+      type: "select",
+      proxies: ["🚀 节点选择", "DIRECT", "⚡ 自动选择"],
+    },
+    ...extraGroups,
+    ...regionGroups,
+  ];
+
+  // ---------- 规则集 ----------
+  const rs = (name, behavior, path) => ({
+    type: "http",
+    behavior,
+    format: "mrs",
+    interval: 86400,
+    url: `${RULESET_BASE}/${path}`,
+    path: `./ruleset/${name}.mrs`,
+  });
+
+  config["rule-providers"] = {
+    private: rs("private", "domain", "geosite/private.mrs"),
+    ads: rs("ads", "domain", "geosite/category-ads-all.mrs"),
+    // AI
+    openai: rs("openai", "domain", "geosite/openai.mrs"),
+    anthropic: rs("anthropic", "domain", "geosite/anthropic.mrs"),
+    gemini: rs("gemini", "domain", "geosite/google-gemini.mrs"),
+    perplexity: rs("perplexity", "domain", "geosite/perplexity.mrs"),
+    bing: rs("bing", "domain", "geosite/bing.mrs"),
+    xai: rs("xai", "domain", "geosite/xai.mrs"),
+    // 国际视频/媒体
+    youtube: rs("youtube", "domain", "geosite/youtube.mrs"),
+    netflix: rs("netflix", "domain", "geosite/netflix.mrs"),
+    disney: rs("disney", "domain", "geosite/disney.mrs"),
+    tiktok: rs("tiktok", "domain", "geosite/tiktok.mrs"),
+    hbo: rs("hbo", "domain", "geosite/hbo.mrs"),
+    primevideo: rs("primevideo", "domain", "geosite/primevideo.mrs"),
+    // 国内视频/媒体
+    bilibili: rs("bilibili", "domain", "geosite/bilibili.mrs"),
+    iqiyi: rs("iqiyi", "domain", "geosite/iqiyi.mrs"),
+    tencent: rs("tencent", "domain", "geosite/tencent.mrs"),
+    // 常用分流
+    telegram: rs("telegram", "domain", "geosite/telegram.mrs"),
+    github: rs("github", "domain", "geosite/github.mrs"),
+    google: rs("google", "domain", "geosite/google.mrs"),
+    apple: rs("apple", "domain", "geosite/apple.mrs"),
+    microsoft: rs("microsoft", "domain", "geosite/microsoft.mrs"),
+    onedrive: rs("onedrive", "domain", "geosite/onedrive.mrs"),
+    steam: rs("steam", "domain", "geosite/steam.mrs"),
+    epicgames: rs("epicgames", "domain", "geosite/epicgames.mrs"),
+    gfw: rs("gfw", "domain", "geosite/gfw.mrs"),
+    cn: rs("cn", "domain", "geosite/cn.mrs"),
+    cn_ip: rs("cn_ip", "ipcidr", "geoip/cn.mrs"),
+    telegram_ip: rs("telegram_ip", "ipcidr", "geoip/telegram.mrs"),
+  };
+
+  // ---------- 分流规则（顺序即优先级） ----------
+  config["rules"] = [
+    "RULE-SET,private,DIRECT",
+    // 去广告
+    "RULE-SET,ads,🛑 广告拦截",
+    // AI 分流
+    "RULE-SET,openai,🤖 AI 服务",
+    "RULE-SET,anthropic,🤖 AI 服务",
+    "RULE-SET,gemini,🤖 AI 服务",
+    "RULE-SET,perplexity,🤖 AI 服务",
+    "RULE-SET,bing,🤖 AI 服务",
+    "DOMAIN-SUFFIX,copilot.microsoft.com,🤖 AI 服务",
+    "DOMAIN-SUFFIX,copilot.cloud.microsoft,🤖 AI 服务",
+    "DOMAIN-SUFFIX,claude.ai,🤖 AI 服务",
+    "DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务",
+    "DOMAIN-SUFFIX,oaistatic.com,🤖 AI 服务",
+    "DOMAIN-SUFFIX,oaiusercontent.com,🤖 AI 服务",
+    "RULE-SET,xai,🤖 AI 服务",
+    // 国际视频/媒体（YouTube/Netflix/TikTok 独立分组，可单独选区）
+    "RULE-SET,youtube,📹 YouTube",
+    "RULE-SET,netflix,🎞️ Netflix",
+    "RULE-SET,tiktok,🎵 TikTok",
+    "RULE-SET,disney,📺 国际媒体",
+    "RULE-SET,hbo,📺 国际媒体",
+    "RULE-SET,primevideo,📺 国际媒体",
+    // 国内媒体直连
+    "RULE-SET,bilibili,🎬 国内媒体",
+    "RULE-SET,iqiyi,🎬 国内媒体",
+    "RULE-SET,tencent,🎬 国内媒体",
+    // 常用服务
+    "RULE-SET,telegram,✈️ Telegram",
+    "RULE-SET,google,🔍 Google",
+    "RULE-SET,github,🐱 GitHub",
+    // 游戏平台
+    "RULE-SET,steam,🎮 游戏平台",
+    "RULE-SET,epicgames,🎮 游戏平台",
+    // Apple Wallet 无现成规则集，用域名规则（需在 apple 规则集之前）
+    "DOMAIN-KEYWORD,applepay,👛 Apple Wallet",
+    "DOMAIN-KEYWORD,apple-pay,👛 Apple Wallet",
+    "DOMAIN-KEYWORD,wallet,👛 Apple Wallet",
+    "RULE-SET,apple,🍎 Apple",
+    "RULE-SET,onedrive,☁️ OneDrive",
+    "RULE-SET,microsoft,🪟 Microsoft",
+    // GFW 列表走代理，其余国内直连
+    "RULE-SET,gfw,🚀 节点选择",
+    "RULE-SET,cn,DIRECT",
+    "RULE-SET,telegram_ip,✈️ Telegram,no-resolve",
+    "RULE-SET,cn_ip,DIRECT,no-resolve",
+    // 兜底
+    "MATCH,🐟 漏网之鱼",
+  ];
+
+  // ---------- DNS（防泄漏核心） ----------
+  config["dns"] = {
+    enable: true,
+    listen: DNS_LISTEN,
+    ipv6: IPV6,
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/16",
+    "fake-ip-filter-mode": "blacklist",
+    "fake-ip-filter": [
+      // 国内域名不走 fake-ip，直接真实解析（需要客户端存在 geosite.dat）
+      "geosite:private",
+      "geosite:cn",
+      "geosite:category-ntp",
+      "+.lan",
+      "+.local",
+      "+.msftconnecttest.com",
+      "+.msftncsi.com",
+    ],
+    "use-hosts": false,
+    "use-system-hosts": false,
+    // 关键：DNS 查询遵循路由规则——国外 DoH 请求经由代理出口发出，ISP 看不到
+    "respect-rules": true,
+    // 默认服务器：国外 DoH（非 CN 域名走这里，经代理防泄漏）
+    nameserver: DNS_GLOBAL,
+    // 节点域名单独用国内 DoH 解析（避免节点域名解析泄漏/被污染）
+    "proxy-server-nameserver": DNS_CN,
+    // 直连域名（国内）使用国内 DoH
+    "direct-nameserver": DNS_CN,
+    "direct-nameserver-follow-policy": false,
+    "nameserver-policy": {
+      "geosite:cn": DNS_CN,
+      "geosite:geolocation-!cn": DNS_GLOBAL,
+    },
+  };
+
+  // ---------- 控制面板（external-controller / Web UI） ----------
+  config["external-controller"] = EXTERNAL_CONTROLLER;
+  config["secret"] = UI_SECRET;
+  config["external-ui"] = "ui";
+  config["external-ui-name"] = "zashboard";
+  config["external-ui-url"] = DASHBOARD_URL;
+
+  // ---------- 入站（流量入口，缺失则客户端无网上网） ----------
+  config["mixed-port"] = MIXED_PORT;
+  config["allow-lan"] = true; // 允许局域网设备连 mixed-port / 面板
+  if (ENABLE_TUN) {
+    config["tun"] = {
+      enable: true,
+      device: "Mihomo",
+      stack: "mixed",
+      "dns-hijack": ["any:53", "tcp://any:53"], // 劫持全部 DNS 查询交给内核 dns 模块
+      "auto-route": true, // 自动接管本机路由（透明代理）
+      "auto-redirect": false,
+      "auto-detect-interface": true,
+      mtu: 1500,
+      "strict-route": false,
+    };
+  }
+
+  // ---------- 其他常用项 ----------
+  config["log-level"] = "info";
+  config["unified-delay"] = true;
+  config["tcp-concurrent"] = true;
+  config["find-process-mode"] = "off";
+  // 注意：global-client-fingerprint 已被新版内核移除，如需指纹需在单个节点上设置 client-fingerprint
+  config["profile"] = { "store-selected": true, "store-fake-ip": true };
+
+  // 域名嗅探（fake-ip 下辅助识别真实目标，可选关闭）
+  config["sniffer"] = {
+    enable: true,
+    "force-dns-mapping": true,
+    "parse-pure-ip": true,
+    "override-destination": true,
+    sniff: {
+      HTTP: { ports: [80, "8080-8880"], "override-destination": true },
+      TLS: { ports: [443, 8443] },
+      QUIC: { ports: [443, 8443] },
+    },
+    "skip-domain": ["+.push.apple.com", "Mijia Cloud", "+.oray.com"],
+  };
+
+  // geo 数据库更新地址（客户端首次缺少 geosite.dat/geoip.dat 时自动下载）
+  // geo 数据库是 release 资产（不在 git 仓库里，jsdelivr 取不到），走 gh-proxy 镜像
+  const GEOX_BASE =
+    "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
+  config["geox-url"] = {
+    geoip: `${GEOX_BASE}/geoip.dat`,
+    geosite: `${GEOX_BASE}/geosite.dat`,
+    mmdb: `${GEOX_BASE}/geoip.metadb`,
+    asn: `${GEOX_BASE}/GeoLite2-ASN.mmdb`,
+  };
+  config["geo-auto-update"] = true;
+  config["geo-update-interval"] = 24;
+
+  return config;
+}
