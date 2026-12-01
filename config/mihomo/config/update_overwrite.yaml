@@ -56,7 +56,7 @@ const DNS_LISTEN = ":53";
 
 // 面板前端（zashboard，内核启动时自动下载到 ./ui 目录，gh-proxy 镜像国内可达）
 const DASHBOARD_URL =
-  "https://gh-proxy.com/https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
+  "https://gh-proxy.org/https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
 
 // 地区识别表：name 为分组名，regex 匹配节点名
 const REGIONS = [
@@ -398,7 +398,7 @@ function main(config) {
   // geo 数据库更新地址（客户端首次缺少 geosite.dat/geoip.dat 时自动下载）
   // geo 数据库是 release 资产（不在 git 仓库里，jsdelivr 取不到），走 gh-proxy 镜像
   const GEOX_BASE =
-    "https://gh-proxy.com/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
+    "https://gh-proxy.org/https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
   config["geox-url"] = {
     geoip: `${GEOX_BASE}/geoip.dat`,
     geosite: `${GEOX_BASE}/geosite.dat`,
